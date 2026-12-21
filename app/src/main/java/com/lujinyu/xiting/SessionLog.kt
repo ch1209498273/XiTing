@@ -50,7 +50,7 @@ internal fun parseSessions(text: String): ParseResult<ListenSession> {
 
 object SessionLog {
 
-    private const val FILE = "sessions.json"
+    internal const val FILE = "sessions.json"
     private const val MAX = 500
     private const val TAG = "XiTing"
 

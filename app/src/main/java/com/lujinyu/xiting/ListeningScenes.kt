@@ -54,7 +54,7 @@ internal object ListeningScenes {
                 startForegroundService(Intent(this, OverlayService::class.java))
                 prefs().edit().putBoolean(Prefs.ASSISTANT_WANTED, true).apply()
                 Toast.makeText(this, R.string.v50_ready, Toast.LENGTH_LONG).show()
-                postRefresh()
+                // 首页随 SessionRuntime 的推送自行刷新（场景 + 服务启动都会发布新快照）
             }.setNegativeButton(R.string.dlg_cancel, null).show()
     }
 }

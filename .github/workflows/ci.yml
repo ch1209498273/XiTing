@@ -1,9 +1,9 @@
 name: CI
 
 # 每次 push / PR：跑全部单测 + 全量 lint + 构建 release APK。
-# 说明：CI 在 ASCII 路径下运行，`gradlew test` 可以直接用（本地中文路径的
-# 镜像脚本只服务于本机）；无 keystore.properties 时 release 自动回落
-# debug 签名（见 app/build.gradle.kts），所以公开仓库 fork 也能构建。
+# 说明：CI 在 ASCII 路径下运行，`gradlew test` 可以直接用（本地中文路径见
+# tools/run_tests.ps1 与 README「运行单元测试」）；无 keystore.properties 时
+# release 自动回落 debug 签名（见 app/build.gradle.kts），所以公开仓库 fork 也能构建。
 # lint 门禁是 forceDarkAllowed 溜进 v3.6.2 的教训（lintVital 只查 fatal，
 # assembleRelease 拦不住 NewApi/翻译缺失这类问题，必须全量 lint）。
 
@@ -13,9 +13,17 @@ on:
   pull_request:
   workflow_dispatch:
 
+# 同一分支的新推送会取消还没跑完的旧构建，不排队浪费
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -50,3 +58,17 @@ jobs:
           name: app-release-apk
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+      # 测试或 lint 失败时也要拿得到报告，否则只能在日志里翻
+      - name: Upload test and lint reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: |
+            app/build/reports/tests/
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+            app/build/reports/lint-results-debug.txt
+          if-no-files-found: ignore
+          retention-days: 14

@@ -154,7 +154,7 @@ internal fun MainActivity.showTimerOptions(initialPreset:ListeningPreset?=null, 
     val dialog=AlertDialog.Builder(this).setTitle(R.string.timer_title)
         .setView(ScrollView(this).apply { addView(body) })
         .setPositiveButton(R.string.dlg_ok,null).setNegativeButton(R.string.dlg_cancel,null)
-        .setNeutralButton(R.string.timer_cancel) { _,_ -> OverlayService.instance?.cancelTimer();postRefresh() }.create()
+        .setNeutralButton(R.string.timer_cancel) { _,_ -> OverlayService.instance?.cancelTimer() }.create()
     // 从系统授权页或播放器那边回到仍开着的弹窗时重读一次，不必关掉重开
     dialog.window?.decorView?.viewTreeObserver?.addOnWindowFocusChangeListener { hasFocus -> if(hasFocus) updateCapability() }
     var cancelPending:(()->Unit)?=null
@@ -214,7 +214,7 @@ internal fun MainActivity.showTimerOptions(initialPreset:ListeningPreset?=null, 
                 pending(false)
                 if(result.accepted) {
                     confirmedScene?.let { SessionRuntime.selectScene(this,if(episode)"episode" else "sleep") }
-                    postRefresh();dialog.dismiss()
+                    dialog.dismiss()
                 } else {
                     feedback.text=getString(result.errorResource.takeIf { it!=0 } ?: R.string.flow_timer_failed)
                     feedback.setTextColor(getColor(R.color.warn_red))

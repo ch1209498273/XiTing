@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.widget.RemoteViews
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -58,15 +59,38 @@ object WidgetData {
      * 全部小部件统一刷新（OverlayService/MainActivity 状态变化时调用）。
      *
      * 只刷新桌面真有实例的档位；一个都没装就直接返回。
+     * 画面内容由 [refreshKey] 列出的输入决定，这些输入没变就什么都不做——
+     * 「听完这集」定时的 tick 每秒都会走到这里，而小组件上的剩余时间是分钟精度。
      * 注意：小组件刚被添加时由各 provider 的 onUpdate 直接调 refresh()，
      * 不经过这里，因此新添加的实例一定能被画出来。
      */
     fun refreshAll(context: Context) {
         val styles = activeStyles(context)
         if (styles.isEmpty()) return
+        val key = refreshKey(context, styles)
+        if (key == lastRefreshKey) return
+        lastRefreshKey = key
         for ((fn, _, style) in PROVIDERS) {
             if (style in styles) fn(context, style)
         }
+    }
+
+    private var lastRefreshKey: String? = null
+
+    /**
+     * 小部件画面只由这些输入决定：会话快照（剩余时间按分钟）、成长值、显示形态与皮肤、
+     * 会话文件（看修改时间和大小，不必读内容）、今天是哪天、语言与屏幕配置、已安装的档位。
+     */
+    private fun refreshKey(context: Context, styles: List<Style>): String {
+        val s = SessionRuntime.snapshot()
+        val sessions = File(context.filesDir, SessionLog.FILE)
+        // 这里每秒都可能被调用：语言读偏好与系统配置，不新建本地化上下文
+        val config = context.resources.configuration
+        return listOf(styles.joinToString(), s.assistant, s.timer, s.displayMinute, s.pause, s.scene,
+            EnergyStore.collectedTotal(context), PetForm.selected(context), PetSkins.active(context).id,
+            sessions.lastModified(), sessions.length(), Streaks.epochDayOf(System.currentTimeMillis()),
+            AppLocales.current(context), config.locales.toLanguageTags(), config.uiMode, config.fontScale,
+            config.densityDpi).joinToString("\u0001")
     }
 
     fun refresh(context: Context, style: Style) {

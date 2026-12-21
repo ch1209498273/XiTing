@@ -18,6 +18,7 @@
 
     python tools/i18n.py sync     # 把 zh 新增的 key 同步到所有语言，保留已有译文
     python tools/i18n.py check     # 报告覆盖率，有未译完则退出码 1（可挂 CI）
+                                  # 检查范围是 values/ 下**所有**字符串文件，不只是 strings.xml
     python tools/i18n.py table     # 覆盖率表格
 
 ## sync 的关键性质：**只增不覆盖**
@@ -192,13 +193,12 @@ def load_dicts():
 
 def targets(include_missing=False):
     """所有非 values（默认）目录。include_missing=True 时，把有词典但还没建
-    strings.xml 的语言也算进来（首次 sync 时用来创建）。"""
+    strings.xml 的语言也算进去（首次 sync 时用来创建）。"""
     out = []
     have = set()
-    for d in sorted(glob.glob(os.path.join(RES, "values-*"))):
-        p = os.path.join(d, "strings.xml")
+    for lang in lang_dirs():
+        p = os.path.join(RES, "values-%s" % lang, "strings.xml")
         if os.path.exists(p):
-            lang = os.path.basename(d).replace("values-", "")
             have.add(lang)
             out.append((lang, p))
     if include_missing:
@@ -206,6 +206,35 @@ def targets(include_missing=False):
             if lang not in have:
                 d = os.path.join(RES, "values-%s" % lang)
                 out.append((lang, os.path.join(d, "strings.xml")))
+    return out
+
+
+# 语言目录：values-<两三个字母>[-r<两个大写字母>]。
+# values-night / values-v31 / values-land 不是语言，不能当成「缺译的语言」来比对。
+LANG_DIR_RE = re.compile(r"^[a-z]{2,3}(-r[A-Z]{2})?$")
+NON_LANG_QUALIFIERS = {"night", "notnight", "tv", "car", "ap"}
+
+
+def lang_dirs():
+    """res/ 下的语言限定符，按字母序。"""
+    out = []
+    for d in sorted(glob.glob(os.path.join(RES, "values-*"))):
+        q = os.path.basename(d).replace("values-", "")
+        if LANG_DIR_RE.match(q) and q not in NON_LANG_QUALIFIERS:
+            out.append(q)
+    return out
+
+
+def string_files():
+    """values/ 下所有含 <string> 的文件名：strings.xml 与各个 *_strings.xml。
+
+    sync 只管 strings.xml，但 check / table 必须看全部——漏掉一个文件，
+    那个文件里的新文案在任何语言下缺了都没人知道。
+    """
+    out = []
+    for f in sorted(glob.glob(os.path.join(SRC, "*.xml"))):
+        if STRING_RE.search(open(f, encoding="utf-8").read()):
+            out.append(os.path.basename(f))
     return out
 
 
@@ -262,55 +291,74 @@ def cmd_sync():
 
 
 def cmd_check():
-    src = dict(parse(os.path.join(SRC, "strings.xml")))
+    """检查 values/ 下**每一个**字符串文件在各语言下的完整性。
+
+    以前只比对 strings.xml，另外 16 个 *_strings.xml 的 235 条文案不在检查范围内，
+    只有全量 lint 兜底。现在逐文件比对：缺译、待译、多余 key 都报出来。
+    """
+    files = string_files()
+    total = sum(len(parse(os.path.join(SRC, f))) for f in files)
     bad = 0
-    for lang, path in targets():
-        cur = dict(parse(path))
-        missing = [k for k in src if k not in cur]
-        todo = [k for k, v in cur.items() if TODO_RE.match(unesc(v).strip())]
-        stale = [k for k in cur if k not in src]
-        n = len(src) - len(todo) - len(missing)
-        pct = 100.0 * n / len(src) if src else 0
-        flag = "✓" if not (missing or todo or stale) else "✗"
-        print("%s %-8s %5.1f%%  (%d/%d)" % (flag, lang, pct, n, len(src)))
-        for k in (missing + todo + stale)[:8]:
-            print("      - %s" % k)
-        if len(missing + todo + stale) > 8:
-            print("      ... 还有 %d 条" % (len(missing + todo + stale) - 8))
-        if missing or todo or stale:
+    for lang in lang_dirs():
+        missing = todo = stale = 0
+        details = []
+        for name in files:
+            src = dict(parse(os.path.join(SRC, name)))
+            cur = dict(parse(os.path.join(RES, "values-%s" % lang, name)))
+            m = [k for k in src if k not in cur]
+            t = [k for k, v in cur.items() if TODO_RE.match(unesc(v).strip())]
+            s = [k for k in cur if k not in src]
+            missing += len(m)
+            todo += len(t)
+            stale += len(s)
+            details += ["%s: %s" % (name, k) for k in m + t + s]
+        n = total - todo - missing
+        pct = 100.0 * n / total if total else 0
+        flag = "✓" if not details else "✗"
+        print("%s %-8s %5.1f%%  (%d/%d)" % (flag, lang, pct, n, total))
+        for d in details[:8]:
+            print("      - %s" % d)
+        if len(details) > 8:
+            print("      ... 还有 %d 条" % (len(details) - 8))
+        if details:
             bad = 1
     print()
-    bad += check_placeholders(os.path.join(SRC, "strings.xml"), None)
+    for name in files:
+        bad += check_placeholders(os.path.join(SRC, name))
     if bad:
         print("⚠ 有 %d 处问题（占位符不一致会在运行时崩溃）" % bad)
     return bad
 
 
 def cmd_table():
-    src = dict(parse(os.path.join(SRC, "strings.xml")))
+    files = string_files()
+    total = sum(len(parse(os.path.join(SRC, f))) for f in files)
     print("语言      覆盖   已译   待译")
     print("-" * 34)
-    for lang, path in targets(include_missing=True):
-        cur = dict(parse(path))
-        todo = sum(1 for v in cur.values() if TODO_RE.match(unesc(v).strip()))
-        done = len([k for k in src if k in cur]) - todo
-        need = len(src) - done
+    for lang in lang_dirs():
+        done = 0
+        for name in files:
+            cur = dict(parse(os.path.join(RES, "values-%s" % lang, name)))
+            todo = sum(1 for v in cur.values() if TODO_RE.match(unesc(v).strip()))
+            done += len([k for k, _ in parse(os.path.join(SRC, name)) if k in cur]) - todo
+        need = total - done
         print("%-8s %5.1f%%  %4d  %4d" % (
-            lang, 100.0 * done / len(src) if src else 0, done, need))
+            lang, 100.0 * done / total if total else 0, done, need))
 
 
-def check_placeholders(src_path, lang_path):
-    """比较各语言与源文的占位符集合。
+def check_placeholders(src_path):
+    """比较各语言与源文的占位符集合（对 values/ 里的每一个字符串文件各跑一遍）。
 
     这是**运行时会崩**的那类错：某语言把 %1$s 写成了 %%1$s（或反之），
     aapt 不会报错，但 getString(id, args) 运行时抛
     IllegalFormatException / MissingFormatArgumentException。
     lint 能报一部分，但手改文件时很容易踩。
     """
+    name = os.path.basename(src_path)
     src = dict(parse(src_path))
     bad = 0
-    for lang, path in targets():
-        cur = dict(parse(path))
+    for lang in lang_dirs():
+        cur = dict(parse(os.path.join(RES, "values-%s" % lang, name)))
         for k, v in cur.items():
             if k not in src:
                 continue
@@ -321,7 +369,7 @@ def check_placeholders(src_path, lang_path):
             a = set(FMT.findall(unesc(src[k]).replace('%%', '\x00')))
             b = set(FMT.findall(unesc(v).replace('%%', '\x00')))
             if a != b:
-                print("   ✗ %-7s %-20s 源=%s 本地=%s" % (lang, k, sorted(a), sorted(b)))
+                print("   ✗ %-7s %-26s %-20s 源=%s 本地=%s" % (lang, name, k, sorted(a), sorted(b)))
                 bad += 1
     return bad
 

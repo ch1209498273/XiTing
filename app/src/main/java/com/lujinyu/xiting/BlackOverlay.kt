@@ -93,6 +93,7 @@ class BlackOverlay(private val context: Context, private val windowType: Int,
     }
     private var badgeListener: ((Int) -> Unit)? = null
     private var onDismissCallback: (() -> Unit)? = null
+    private var unsubscribeSession: (() -> Unit)? = null   // 定时变化由 SessionRuntime 推送（show 订阅，hide 退订）
     private var directUnlock = false          // 轻点直接解锁（跳过两段式）
     private var mistouchGuard = false         // 防误触：双击解锁/长按返回/锁屏保留黑幕
     private var showInfo = false              // 黑幕时钟/电量显示（默认关，首页可开）
@@ -557,6 +558,7 @@ class BlackOverlay(private val context: Context, private val windowType: Int,
             unlockPill = pill
             mediaRow = media
             isShowing = true
+            unsubscribeSession=SessionRuntime.subscribe { refreshTimer() }
             if(recordSession && !demo)com.lujinyu.xiting.listening.ListeningRecorder.start(context)
             sessionStart = if(recordSession)System.currentTimeMillis() else 0L
             sessionStartElapsed = SystemClock.elapsedRealtime()
@@ -597,43 +599,42 @@ class BlackOverlay(private val context: Context, private val windowType: Int,
     }
 
     fun hide() {
+        unsubscribeSession?.invoke();unsubscribeSession=null
         if(recordSession && !demo && isShowing)com.lujinyu.xiting.listening.ListeningRecorder.stop(context)
         PlaybackSelection.endAutomaticCurtain()
         main.removeCallbacks(relockRunnable)
         awake = false
         if (sessionStart > 0) {
-            val now = System.currentTimeMillis()
             // 时长用单调时钟：就算系统时间被改/跨天，记录的也是真实经过的时间。
-            // 只有设备中途重启（elapsed回绕为负）才退回墙钟差。
-            val elapsed = SystemClock.elapsedRealtime() - sessionStartElapsed
-            val raw = if (elapsed >= 0) elapsed else now - sessionStart
             // 锁屏期间不算听剧：否则按电源键锁一夜会被记成整夜播放。
-            val screenOff = screenOffTotal + if(screenOffAt > 0) (SystemClock.elapsedRealtime() - screenOffAt).coerceAtLeast(0) else 0
-            val dur = (raw - screenOff).coerceAtLeast(0)
-            SessionLog.add(context, ListenSession(sessionStart, now, dur, SessionLog.MODE_BLACK))
+            // 算式与边界情况见 SessionSettlement（纯函数，有单测）。
+            val settled=SessionSettlement.settle(sessionStart,sessionStartElapsed,screenOffTotal,screenOffAt,
+                System.currentTimeMillis(),SystemClock.elapsedRealtime())
+            val dur = settled.durationMs
+            SessionLog.add(context, ListenSession(sessionStart, settled.endedAt, dur, SessionLog.MODE_BLACK))
             // 省电实测：用能量计数器的**差值**记录本次黑屏段真实能耗。
             // 零打扰 —— 用户什么都没做，一次会话就是一个精确样本。
             // 跨过锁屏的样本不采：能量差值包含熄屏段，会把黑幕的单位时间功耗算低。
             val startUwh = sessionStartUwh
-            if (screenOff == 0L && startUwh != null && !PowerCalib.isCharging(context)) {
+            if (settled.lockedOutMs == 0L && startUwh != null && !PowerCalib.isCharging(context)) {
                 PowerCalib.energyCounter(context)?.let { endUwh ->
                     PowerCalib.recordSegment(context, startUwh, endUwh, dur, black = true)
                 }
             }
             // 稀有能量掉落：≥5 分钟的会话 10% 概率刷出雷暴能量（每日一次），惊喜钩子
             try {
-                if (dur >= 300_000) {
+                if (dur >= SessionSettlement.RARE_MIN_MS) {
                     val sp = context.prefs()
                     // 用 epochDayOf 而不是 SimpleDateFormat("yyyyMMdd")：
                     // 后者受 locale 影响（th-TH 佛历、阿拉伯语非 ASCII 数字），
                     // 用户换语言/换系统区域后可能算出不同的「今天」，
                     // 于是“每日一次”的去重失效，同一天能反复掉能量。
-                    val today = Streaks.epochDayOf(now)
+                    val today = Streaks.epochDayOf(settled.endedAt)
                     if (sp.getLong(Prefs.LAST_RARE_DAY, -1L) != today &&
                         java.util.Random().nextFloat() < 0.10f
                     ) {
                         sp.edit().putLong(Prefs.LAST_RARE_DAY, today).apply()
-                        val bonus = (dur / 60_000).toInt().coerceAtLeast(15)
+                        val bonus = SessionSettlement.rareBonus(dur)
                         EnergyStore.add(context, bonus)
                         android.widget.Toast.makeText(
                             context,
@@ -646,9 +647,8 @@ class BlackOverlay(private val context: Context, private val windowType: Int,
             // 听剧产生能量球：每满 1 分钟 1 点能量（含跨会话余数累积，不浪费零头）
             try {
                 val sp = context.prefs()
-                val carry = sp.getLong(Prefs.ENERGY_CARRY_MS, 0) + dur
-                val energy = (carry / 60000).toInt()
-                sp.edit().putLong(Prefs.ENERGY_CARRY_MS, carry % 60000).apply()
+                val (energy,carry)=SessionSettlement.energy(sp.getLong(Prefs.ENERGY_CARRY_MS, 0),dur)
+                sp.edit().putLong(Prefs.ENERGY_CARRY_MS, carry).apply()
                 if (energy > 0) EnergyStore.add(context, energy)
             } catch (_: Exception) {
             }

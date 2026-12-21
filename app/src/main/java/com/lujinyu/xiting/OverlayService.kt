@@ -101,13 +101,7 @@ class OverlayService : Service() {
             try { player?.registerCallback(playerCallback,main) } catch(_:RuntimeException) {}
         }
         val state=try { player?.playbackState } catch(_:RuntimeException) { null }
-        val phase=when {
-            timerEndAt<=0 && timerResult!=0 -> TimerPhase.ENDED
-            timerEndAt<=0 -> TimerPhase.NONE
-            episodeWaiting -> TimerPhase.WAITING
-            episodeTarget!=null -> TimerPhase.EPISODE
-            else -> TimerPhase.FIXED
-        }
+        val phase=TimerProjection.phase(timerEndAt,episodeTarget!=null,episodeWaiting,timerResult!=0)
         SessionRuntime.publish(this,SessionRuntime.snapshot().copy(
             assistant=if(instance===this)AssistantPhase.RUNNING else AssistantPhase.IDLE,
             curtain=if(black?.isShowing==true && demoOverlay==null) {
@@ -163,6 +157,13 @@ class OverlayService : Service() {
     private var bubble: View? = null
     private var black: BlackOverlay? = null
 
+    /** 会话状态的订阅、最近一次渲染的输入、前台状态与语言代号（见 renderOutputs / leaveForeground） */
+    private var unsubscribeSession:(()->Unit)?=null
+    private var lastRenderKey:List<Any?>?=null
+    private var foreground=false
+    /** 语言切换时加一：通知文案变了，但其余输入没变，要靠它触发重发 */
+    private var renderGeneration=0
+
     /** 悬浮球 400ms 长按判定（提为字段，便于来电/重建时主动撤销） */
     private var longPressCheck: Runnable? = null
 
@@ -177,7 +178,8 @@ class OverlayService : Service() {
 
     /** 悬浮球是否存在（供自愈检测：服务在跑但球丢了就重建） */
     fun isBubbleVisible(): Boolean = bubble != null
-    internal fun onCurtainStateChanged() { refreshNotification() }
+    /** 黑幕锁定/唤醒切换后由 BlackOverlay 回调：只需发布状态，各出口订阅后自己渲染 */
+    internal fun onCurtainStateChanged() { publishSession() }
     internal fun refreshSessionSnapshot() { publishSession() }
 
     private fun hideAllBlack() {
@@ -335,6 +337,7 @@ class OverlayService : Service() {
 
     /** 语言切换后调用：把常驻的系统级文案（球/通知/渠道名）换成当前语言 */
     fun refreshLocale() {
+        renderGeneration++
         createChannel()
         rebuildBubble()
         refreshNotification()
@@ -386,7 +389,12 @@ class OverlayService : Service() {
         lastLocales = resources.configuration.locales.toLanguageTags()
         prefs.edit().putBoolean(Prefs.ASSISTANT_WANTED, true).apply()
         createChannel()
+        publishSession()
         startForeground(NOTIF_ID, buildNotification())
+        lastRenderKey=renderKey()
+        foreground=true
+        // 从这一刻起，状态一变各出口自己渲染；服务销毁时退订（见 onDestroy）
+        unsubscribeSession=SessionRuntime.subscribe { renderOutputs() }
         // 上次退出时留的「撤销」通知：助手已重启，清掉
         (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).cancel(NOTIF_EXIT_ID)
         showBubble()
@@ -457,6 +465,7 @@ class OverlayService : Service() {
             }
             ACTION_EXIT -> {
                 prefs.edit().putBoolean(Prefs.ASSISTANT_WANTED, false).apply()
+                leaveForeground()
                 hideAllBlack()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -484,6 +493,8 @@ class OverlayService : Service() {
     }
 
     override fun onDestroy() {
+        // 先退订：下面还会发布最终状态，已停止的前台服务不能再把通知补发回来
+        unsubscribeSession?.invoke();unsubscribeSession=null
         if(!::prefs.isInitialized) { super.onDestroy();return }
         if(timerEndAt>0)com.lujinyu.xiting.listening.ListeningRecorder.timerEnded(this,"interrupted",listeningTimerId)
         stopPauseObservation?.invoke();stopPauseObservation=null
@@ -514,6 +525,8 @@ class OverlayService : Service() {
         // 漏释放等于「退出助手后仍在耗电」——对一款卖省电的 App 是最严重的反噬。
         releaseWakeLock()
         publishSession()
+        // 服务已经退出，不会再有订阅者替小组件刷新；最后这一次状态变化要自己补上
+        WidgetData.refreshAll(this)
         super.onDestroy()
     }
 
@@ -814,6 +827,7 @@ class OverlayService : Service() {
     /** 彻底退出助手（长按确认/通知/磁贴共用）：球与黑幕全撤，留一条可撤销通知 */
     private fun exitAssistant() {
         prefs.edit().putBoolean(Prefs.ASSISTANT_WANTED, false).apply()
+        leaveForeground()
         hideAllBlack()
         hideExitConfirm()
         bubble?.let { b -> try { wm.removeView(b) } catch (_: Exception) {} }
@@ -821,6 +835,15 @@ class OverlayService : Service() {
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         showUndoNotification()
+    }
+
+    /**
+     * 退出助手的第一步。通知马上要被 stopForeground 撤掉，之后迟到的状态刷新
+     * （媒体会话回调等）不能再把它补发回来；小组件仍要跟着刷，所以只停通知、不停小组件。
+     */
+    private fun leaveForeground() {
+        foreground=false
+        unsubscribeSession?.invoke();unsubscribeSession=null
     }
 
     private fun showUndoNotification() {
@@ -849,8 +872,7 @@ class OverlayService : Service() {
         set(value) { timerController.deadline=value }
 
     fun timerRemainingMs(): Long =
-        if (timerEndAt > 0 && episodeWaiting) episodeRemainingMs
-        else if (timerEndAt > 0) (timerEndAt - SystemClock.elapsedRealtime()).coerceAtLeast(0) else 0
+        TimerProjection.remainingMs(timerEndAt,episodeWaiting,episodeRemainingMs,SystemClock.elapsedRealtime())
 
     private var timerPauseKeepBlack:Boolean
         get()=timerController.pauseKeepBlack
@@ -904,18 +926,13 @@ class OverlayService : Service() {
                 refreshNotification()
                 return@Runnable
             }
-            episodeWaiting=!reading.advancing
-            episodeRemainingMs=reading.remainingMs.coerceAtMost(SleepTimerPolicy.MAX_DURATION_MS)+4_000
-            val now=SystemClock.elapsedRealtime()
-            if(episodeWaiting || reading.remainingMs>0) {
-                episodeGraceAt=0
-                timerEndAt=now+episodeRemainingMs
+            val step=EpisodeTimerPolicy.step(reading.remainingMs,reading.advancing,episodeGraceAt,SystemClock.elapsedRealtime())
+            episodeWaiting=step.waiting;episodeRemainingMs=step.remainingMs;episodeGraceAt=step.graceAt;timerEndAt=step.deadline
+            if(step.keeping) {
                 refreshNotification()
                 main.postDelayed(timerTick,1_000)
                 return@Runnable
             }
-            if(episodeGraceAt==0L) episodeGraceAt=now+4_000
-            timerEndAt=episodeGraceAt
         }
         if (SystemClock.elapsedRealtime() >= timerEndAt) {
             timerEndAt = 0
@@ -1134,7 +1151,6 @@ class OverlayService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        publishSession()
         val openPi = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -1166,10 +1182,34 @@ class OverlayService : Service() {
             .build()
     }
 
+    /**
+     * 保留原名与全部调用点，语义从「无条件重发通知」变成「发布状态，各出口按差异刷新」。
+     * 快照变了，订阅者会自己渲染；没变但悬浮球显隐、语言这些非状态输入变了的，
+     * 由这里的第二次渲染补上（各出口内容没变就不重做）。
+     */
     private fun refreshNotification() {
         publishSession()
-        WidgetData.refreshAll(this) // 小部件状态同步
-        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIF_ID, buildNotification())
+        renderOutputs()
+    }
+
+    /** 通知与小组件：只有可见内容变了才真正重做。 */
+    private fun renderOutputs() {
+        val key=renderKey()
+        if(foreground && key!=lastRenderKey) {
+            lastRenderKey=key
+            (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIF_ID,buildNotification())
+        }
+        WidgetData.refreshAll(this) // 内部同样按内容差异决定是否重画
+    }
+
+    /**
+     * 通知画面只由这些输入决定：快照里的运行状态、定时（分钟精度）与暂停结果，
+     * 黑幕是否在显示，悬浮球是否隐藏，以及语言。先比输入再构建通知——
+     * 「听完这集」定时的 tick 每秒都会走到这里，构建一次通知远比比较几个字段贵。
+     */
+    private fun renderKey():List<Any?> {
+        val s=SessionRuntime.snapshot()
+        return listOf(s.assistant,s.timer,s.displayMinute,s.pause,isAnyBlackShowing(),
+            prefs.getBoolean(Prefs.BUBBLE_HIDDEN,false),renderGeneration)
     }
 }

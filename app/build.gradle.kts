@@ -1,3 +1,4 @@
+import java.nio.charset.Charset
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Properties
@@ -132,12 +133,33 @@ dependencies {
 
 tasks.withType<Test>().configureEach {
     jvmArgs("-Dfile.encoding=UTF-8", "-Dsun.jnu.encoding=UTF-8")
-    // AGP 只把 javac 的输出目录挂上单测运行时 classpath。本模块的测试全是纯 Kotlin，
-    // javac 什么都不产出，于是 tmp/kotlin-classes/<variant>UnitTest 里的测试类
-    // 不在 classpath 上 —— Gradle 能扫到类名（它自己在 daemon 里读目录），
-    // worker 却 Class.forName 失败，于是每个测试类都报
-    // 「java.lang.ClassNotFoundException: com.lujinyu.xiting.XxxTest」。
-    // 这里按变体名补回 Kotlin 编译输出。task 名形如 testDebugUnitTest → debugUnitTest。
-    val variantDir = name.removePrefix("test").replaceFirstChar { it.lowercase() }
-    classpath += files(layout.buildDirectory.dir("tmp/kotlin-classes/$variantDir"))
+    // 项目路径含中文时，这一步决定单测能否在原地跑；原因与修法见 unitTestLaunchProblem
+    doFirst { unitTestLaunchProblem(rootDir.path)?.let { throw GradleException(it) } }
+}
+
+/**
+ * 单测进程启动预检：能预见到「所有测试类 ClassNotFoundException」时就提前说清原因。
+ *
+ * Gradle 启动测试进程时把 classpath 写进一个 @argfile，编码取守护进程的默认字符集；
+ * JDK 25 的启动器读 @argfile 固定用系统 ANSI 代码页，不理会 -Dsun.jnu.encoding。
+ * 项目路径含中文时两边不一致，classpath 里的路径被解错，测试类一个都加载不到。
+ * 2026-12-20 对照实验：同一份 argfile 以 GBK 写入即正确；守护进程改用
+ * -Dfile.encoding=COMPAT 后，仓库原路径跑 247 项全绿。
+ *
+ * 历史上这个报错曾被误判成「AGP 没把 Kotlin 编译输出挂上 classpath」，并据此给
+ * 测试任务补了一段 kotlin-classes 目录。实测去掉那段补丁后 247 项照常全绿，已删除。
+ */
+fun unitTestLaunchProblem(projectPath: String): String? {
+    if (projectPath.all { it.code < 128 }) return null
+    if (System.getProperty("os.name")?.startsWith("Windows") != true) return null
+    // 只对实测出该行为的 JDK 25 及以上报错，避免误伤尚未验证的旧版本
+    if (JavaVersion.current() < JavaVersion.forClassVersion(69)) return null
+    val written = Charset.defaultCharset().name()
+    val decoded = System.getProperty("sun.jnu.encoding")
+    if (written == decoded) return null
+    return "单测进程的 classpath 含非 ASCII 路径（项目目录：$projectPath），" +
+        "而 Gradle 守护进程按 $written 写 @argfile，JDK ${JavaVersion.current()} 的启动器却按 $decoded 解码，" +
+        "测试类会全部 ClassNotFoundException。\n" +
+        "请改用 tools/run_tests.ps1，或让守护进程按系统代码页写 argfile 后重试：\n" +
+        "  gradle :app:testDebugUnitTest \"-Dorg.gradle.jvmargs=-Xmx2048m -Dfile.encoding=COMPAT\""
 }

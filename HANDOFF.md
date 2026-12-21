@@ -25,9 +25,9 @@
 - 包名 `com.lujinyu.xiting`，versionCode 101 / versionName 6.2.0
 - `minSdk 26` / **`targetSdk 35`（刻意不升，见第五节 + docs/targetsdk36_黑幕兼容预研.md）**
 - 主源码 **12,631 行** Kotlin（`wc -l app/src/main/java/**/*.kt` 实测，2026-10-18 校正。此前本行写「约 6800 行」，已过期一倍），单模块
-- **38 个 JVM 单测文件 / 232 项**，另有 **26 个 androidTest 设备检查文件**（见第八节口径）
-- **路径含中文是既定事实**：用户 2026-10-11 明确拍板**不迁移**纯 ASCII 路径，
-  测试继续走 `tools/run_tests.ps1` 镜像方案，别再提搬迁
+- **38 个 JVM 单测文件 / 232 项**（2026-12-20 架构升级阶段 0+1 后为 **42 个 / 270 项**），另有 **26 个 androidTest 设备检查文件**（见第八节口径）
+- **路径含中文是既定事实**：用户 2026-10-11 明确拍板**不迁移**纯 ASCII 路径，别再提搬迁。
+  测试继续走 `tools/run_tests.ps1`——2026-12-20 起改为**原路径直跑**（不再镜像），见第五节第 1 条
 
 ---
 
@@ -90,6 +90,8 @@
 **2026-11-07 发版前清理（已随 v6.2.0 发布，提交 `9248fa8`）**：死 import 实测 13 条 / 6 个文件（我上一轮口头说的"约 20 条"是旧口径，把已清掉的算进去了）。未使用资源 63 条逐条验证后才删：先确认全仓没有 `getIdentifier` 之类动态取名，再把扫描面扩到 `AndroidManifest.xml`、`tools/*.py`、`*.kts`、根目录 json——62 条零真实引用（59 字符串 × 8 语言包 + 1 drawable + 2 color 文件），删完 `bg_nav_item.xml` 后 `on_brand` 悬空，属预期级联，`values/` 与 `values-night/` 的 `upgrade_colors.xml` 各只剩它一条，整文件删除。**又一处自己的分类错误当场纠正**：`v50_scenes` 我先前判成"测试在用"，实际 `UiCorrectionDeviceChecks:17` 用的是字符串字面量 tag `"v50_scenes"`，不是 `R.string.v50_scenes`——文本匹配骗了我，它确是孤儿，一并删 8 个语言包。结果 lint 警告 77 → 14、未使用资源 63 → 0、错误仍 0；单测 38 类 247 例 0 失败；i18n 各包同步 357/357；设备检查 `correctionOnly`、`incrementDialogs`（96 对话框）、默认全流程、`session_text`、`app_choices` 全 PASS。
 
 发布符号（外部核对，不采信脚本 stdout）：标签 `v6.2.0` → `535d417`（2026-11-12 按要求从 release 提交 `93c9494` 移到当前提交；两者 `app/` 与构建配置 diff 为空，APK 仍构建自 `93c9494`，资产与 sha256 不变）；GitHub Release id 437411669，非 draft、latest=true，资产 `XiTing-6.2.0.apk` **1,316,304 bytes**，sha256 `c17cf4f499f0…`；签名者证书摘要与 v6.0.0/v6.1.0 相同（同一把发布键）；蒲公英 build 23。release 包内 `aapt dump` 检索到 `setting_entry_order`/`playback_source_card` 与「常用入口顺序」「恢复默认顺序」，而已删的 `bg_nav_item`/`on_brand`/`v50_scenes` 在包内 0 命中——加进去的和删掉的都在包里验过。CI 42350948549 success。完整字段见 `docs/releases/v6.2.0-publication.json`。
+
+**2026-12-20 架构升级阶段 0+1（未发版、未提交；真机已验，范围见本条中段）**：方案、实施记录与真机验收见 `docs/架构升级方案_20261220.md`。要点：① 单测可在仓库原路径直跑——`tools/run_tests.ps1` 不再镜像，根因是 Gradle 按守护进程默认字符集（UTF-8）写 `@argfile`，JDK 25 启动器却固定按系统代码页解码；`app/build.gradle.kts` 里给测试任务补 kotlin-classes 目录的那段确认是误判，已删，并加了启动预检。② 新增纯 Kotlin 的 `SessionHub`（订阅 + 变更检测），`SessionRuntime` 成为唯一状态出口；通知、小组件、黑幕计时、首页改为订阅渲染并按内容差异刷新；移除 4 处服务状态驱动的 `postRefresh()`。③ 单测 247 → 270；`i18n.py check` 覆盖全部 592 条；CI 失败时也归档报告。验证：双变体单测、全量 lint、release 构建、i18n 全过；api35 模拟器默认 14 项 + `upgradeOnly` + `flowOnly` 通过。**真机（PME110，当天读到系统已是 Android 17 / API 37）**：release `install -r` 覆盖 v6.2.1 后，启动助手、开黑幕与通知按钮切换、轻点解锁与返回、1 分钟定时到点自动撤幕、黑幕下优酷声音继续、退出助手均通过，崩溃缓冲区为空；`privateFlags` 反射在 17 上生效。**真机没验到**：带播放器的两种定时（优酷在 17 上的媒体会话一直报「已暂停、无元数据」，触发不了）、小组件（桌面没放）、退出后的主按钮文案（卡片滚出了屏幕，只截到胶囊变回「未运行」）。**验收留下的痕迹**：两段 ≥1 分钟的测试黑幕记进了真实统计（今日、近 7 天各 +2 分）；优酷由 adb 打开，结束后已 `force-stop`。**验收结束时自动旋转开关是开**（开始与 22:33 中途读到都是关），本轮没有任何 `settings put`，变化出在中途手机被手动操作的那段，没有代为恢复。**发现未修**：`v50Only` 设备检查自 v6.0.0 起失效——`SessionOutcomeDeviceChecks.kt:29` 断言备份版本为 4，实际已是 5，同一行的 `session_outcomes` 数量条件也不成立。**重构注意**：订阅回调必须便宜。首版让首页在每次状态变化时做整页刷新，在无窗口模拟器上挤占主线程，700ms 的短定时被服务判为过期，设备检查「服务定时与演示生命周期」失败；改成只画 `renderSessionViews()` 那三个控件后通过。**真机 adb 自动化的坑（这台 ColorOS / Android 17）**：① 定时弹窗被数字键盘盖住时，`uiautomator dump` 给出的按钮坐标落在键盘上（点到数字键），要先点空白处收起键盘、核对 `mImeWindowVis=0` 再点；② 黑幕解锁面板 5 秒自动重锁，解锁与「返回播放器」要连点，中间别插 `uiautomator dump`；③ 优酷首页顶部的大播放器是广告位，点它会进广告落地页，要走剧集详情页；④ `screencap` 的输出不能过 `tr -d '\r'`，PNG 会坏；⑤ `uiautomator` 把可点击的 `card_black` 报成 `Button`，它的 content-desc 是 ColorOS 用子控件文案合成的，**会滞后**（启动助手后仍是旧文案，应用自己从没设过它），别拿它判断状态，看 `pill_status` / `hero_title`；⑥ `logcat` 主缓冲只有 256KB，应用日志很快被刷掉，关键日志当场落盘；⑦ 点按前必须核对前台（`topResumedActivity`），用户中途用手机时点击会落到别的应用。
 
 **2026-11-12 真机复核与标签移动**：v6.2.0 在 PME110（Android 16）上补验了「播放器后台出声 → 定时弹窗单选变亮」，只覆盖优酷；爱奇艺/抖音会话可读但进不到 PLAYING，B 站未装。记录 `docs/uat-physical-v620-20261107/`。同日按要求把 `v6.2.0` 标签移到当前提交。**网络坑**：本机 `github.com:443` 的 DNS 答案 `20.205.243.166` 当时不通（`api.github.com` 与 `140.82.112.3` 等其它边缘 IP 均通，`curl --resolve` 正对照确认），HTTPS 的 git push/ls-remote 会挂到 300s 超时；改走 `ssh://git@ssh.github.com:443/…` 即通（已有 ed25519 钥匙）。判这类故障别只看 push 的回显——管道会把失败吞成 exit 0。
 
@@ -556,16 +558,21 @@ Achievements.evaluate(this, sessions.size, maxMs, listenDays, stageNow)
 
 ## 五、十三个会绊倒人的坑
 
-### 1. `gradle test` 在这个路径下跑不了（必须用脚本）
+### 1. `gradle test` 在这个路径下跑不了（必须用脚本，或带一个参数）
 
-项目路径含中文（`D:\AI任务\zcode\息屏听剧`）。Gradle 执行单测时 fork 一个测试进程，
-用 `@argfile` 传 classpath，而 JVM 解析 argfile 发生在 `-Dfile.encoding` 等参数**生效之前**，
+项目路径含中文（`D:\AI任务\zcode\息屏听剧`）。Gradle 启动测试进程时把 classpath 写进
+`@argfile`，**按守护进程的默认字符集（UTF-8）编码**；JDK 25 的启动器读 argfile
+**固定用系统 ANSI 代码页（GBK）**，`-Dsun.jnu.encoding`、`JDK_JAVA_OPTIONS` 都改变不了，
 中文路径被解错 → 所有测试类 `ClassNotFoundException`。
 
-- 已用对照实验确认（整份项目复制到 `D:\xtest` → 42 个测试全绿）
+- 2026-12-20 对照实验：同一份 argfile 以 GBK 写入即正确；守护进程改用
+  `-Dfile.encoding=COMPAT` 后，**仓库原路径跑 247 项全绿**
+- `tools/run_tests.ps1` 据此改为原路径直跑（不再镜像到临时 ASCII 目录）；直接跑
+  `gradle test` 时 `app/build.gradle.kts` 的启动预检会把原因和修法打印出来
 - `gradlew` 同样受影响（第一次跑要下 128MB 发行包）
-- **`assembleDebug` / `assembleRelease` 不受影响**
-- 根治要把项目移到纯 ASCII 路径（用户尚未决定）
+- **`assembleDebug` / `assembleRelease` 从来不受影响**
+- `app/build.gradle.kts` 里曾给测试任务补 kotlin-classes 目录的那段是误判
+  （归因成「AGP 没挂 Kotlin 输出」），实测去掉后照常全绿，已删除
 
 ### 2. PowerShell 5.1 的编码陷阱
 
@@ -584,7 +591,7 @@ Achievements.evaluate(this, sessions.size, maxMs, listenDays, stageNow)
 
 ### 4. 真机安装只能装 release 包
 
-手机（OPPO PME110 / Android 16）上装的是**正式签名**版。
+手机（OPPO PME110；2026-12-20 读到系统为 Android 17 / API 37，11 月复核时还是 16）上装的是**正式签名**版。
 `app-debug.apk` 签名不匹配，`install -r` 会失败。
 要用 `app/build/outputs/apk/release/app-release.apk`。
 
@@ -698,7 +705,7 @@ layoutParams，设了也是白设。正确做法是把 `WindowManager.LayoutPara
 
 ## 六、已做过的真机验证结论（别重复劳动）
 
-OPPO PME110 / Android 16（API 36）实测确认：
+OPPO PME110 实测确认（下列四条测于 Android 16 / API 36；**2026-12-20 读到系统已是 Android 17 / API 37**，当天在 17 上只复核了背光关闭 `sbrt=0.0 bbrt=0.0`、刘海常驻、`privateFlags` 生效三项，见 `docs/架构升级方案_20261220.md`，其余未重测）：
 
 - **背光真关**：`sbrt=0.0 bbrt=0.0`，且 `dumpsys display` 显示面板 2 nits（上限 490），
   截图纯黑。唤醒后恢复到 1473~1883 nits。
@@ -769,8 +776,8 @@ OPPO PME110 / Android 16（API 36）实测确认：
 
 - ✔（2026-10-11）MainActivity 三步瘦身完成（1760 → 1099 行，见第三节）；
   **页面绑定层刻意未拆**（回归风险中心），新增功能代码一律进独立文件。
-- `gradle test` 只能走镜像脚本（路径含中文）：**用户 2026-10-11 拍板不迁移路径**，
-  此项永久关闭，别再提。
+- 路径含中文：**用户 2026-10-11 拍板不迁移路径**，此项永久关闭，别再提。
+  （单测运行方式已于 2026-12-20 改为原路径直跑，见第五节第 1 条，不再是欠账。）
 - ✔（2026-10-11）分享海报：1:1 比例 + 版式声明化已实施（PosterLayout）；
   **二维码缓做**（自实现路线，等 1:1 跑通后作为独立小任务）、
   **9:16 不做**（无抖音渠道需求）、相册策略维持现状（MediaStore 是零依赖下最顺路径）、

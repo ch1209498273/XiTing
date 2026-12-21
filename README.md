@@ -271,13 +271,15 @@ gradle assembleRelease -Pdist=wechat-张三
 powershell -ExecutionPolicy Bypass -File tools\run_tests.ps1
 ```
 
-脚本会把源码镜像到临时 ASCII 路径再跑，跑完汇总结果并清理现场。
+脚本直接在仓库路径下跑，跑完汇总各测试类的结果。
 
-**为什么要绕这一圈**：本项目路径含中文，Gradle 执行单测时 fork 的测试进程
-通过 `@argfile` 接收 classpath，而 JVM 解析 `@argfile` 发生在
-`-Dfile.encoding` 等参数生效之前，中文路径被解错，于是**所有测试类都报
-ClassNotFoundException**。已用对照实验确认：同一份代码复制到纯 ASCII 路径后
-全部测试绿。`assembleDebug` / `assembleRelease` 不受影响，只有单测任务受影响。
+**为什么不带参数直接 `gradle test` 会失败**：本项目路径含中文。Gradle 启动测试进程时把
+classpath 写进 `@argfile`，按守护进程的默认字符集（UTF-8）编码；而 JDK 25 的启动器读
+`@argfile` 固定用系统 ANSI 代码页（GBK），中文路径被解错，于是**所有测试类都报
+ClassNotFoundException**。脚本给守护进程加 `-Dfile.encoding=COMPAT`，让它按系统代码页写
+argfile，两边一致后原路径即可跑通（2026-12-20 实测 247 项全绿）。直接跑 `gradle test` 时，
+`app/build.gradle.kts` 的启动预检会把这段原因和修法打印出来。
+`assembleDebug` / `assembleRelease` 不受影响，只有单测任务受影响。
 
 覆盖范围（v6.2.0 共 **247** 个）：
 
@@ -297,7 +299,7 @@ ClassNotFoundException**。已用对照实验确认：同一份代码复制到�
   弹性收缩方向（`PosterLayoutTest`）
 - ±30 秒的目标位置换算：越片尾夹片尾、越片头夹 0、时长缺失只保下限（`SeekMathTest`）
 
-参数：`-Variant release` 跑 release 变体，`-KeepMirror` 保留镜像目录便于排查。
+参数：`-Variant release` 跑 release 变体，`-Clean` 强制重跑全部任务（含编译）。
 
 ---
 

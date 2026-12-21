@@ -62,6 +62,11 @@ class MainActivity : Activity() { // MARKER_TEST_9271
     private lateinit var navSettings: LinearLayout
     internal var tab = TAB_HOME
     private var playbackObserver:PlaybackSourceObserver?=null
+    private var unsubscribeSession:(()->Unit)?=null
+    private var lastViewKey:String?=null
+    private var lastAssistant=AssistantPhase.IDLE
+    private var renderPosted=false
+    private var statsPending=false
     internal var evolutionDialog:android.app.AlertDialog?=null
 
     // 首页控件
@@ -247,7 +252,7 @@ class MainActivity : Activity() { // MARKER_TEST_9271
                 prefs().edit().putBoolean(Prefs.ASSISTANT_WANTED, true).apply()
                 Toast.makeText(this, getString(R.string.toast_assistant_started), Toast.LENGTH_SHORT).show()
             }
-            postRefresh()
+            // 不必延时轮询：服务起来后 SessionRuntime 会推来 RUNNING / IDLE，见 subscribeSession
         }
 
         pageHome.findViewById<View>(R.id.timer_chip).setOnClickListener { showTimerOptions() }
@@ -272,6 +277,7 @@ class MainActivity : Activity() { // MARKER_TEST_9271
         }
         refreshStates()
         refreshHomeStats()
+        subscribeSession()
         ReportPoster.maybeNotifyMonthly(this) // 跨月首次回到前台：上月月报本地推送
         if (tab == TAB_STATS) renderStats()
         showDemoFeedback()
@@ -279,6 +285,7 @@ class MainActivity : Activity() { // MARKER_TEST_9271
     }
 
     override fun onStop() {
+        unsubscribeSession?.invoke();unsubscribeSession=null
         playbackObserver?.close();playbackObserver=null
         super.onStop()
         if(restoreRecoveryFailed)return
@@ -397,29 +404,52 @@ private fun checkRestore() {
         super.onDestroy()
     }
 
+    /**
+     * 只给已落盘的数据用（历史删除、备份恢复、新手引导确认）：那些变化不经过会话状态，
+     * 且可能在后台线程写完才回调，所以延后一拍再刷。
+     * 服务启停、定时增减这类状态变化不走这里，由 subscribeSession 推送。
+     */
     internal fun postRefresh() {
         Handler(Looper.getMainLooper()).postDelayed({ refreshStates(); refreshHomeStats() }, 400)
     }
+
+    /**
+     * 订阅会话状态：服务启停、定时增减由 SessionRuntime 推过来，首页不再靠固定延时轮询。
+     * 只在首页显示的那几项变了才重画，而且只画那几个控件（见 renderSessionViews）；
+     * 刷新排到下一条主线程消息，因为发布可能发生在一串状态更新的中途
+     * （服务 onCreate 里 instance 还没赋值时就会先发布一次 RUNNING）。连着来几次发布只排一次。
+     */
+    private fun subscribeSession() {
+        unsubscribeSession?.invoke()
+        val s=SessionRuntime.snapshot()
+        lastViewKey=viewKey(s);lastAssistant=s.assistant
+        unsubscribeSession=SessionRuntime.subscribe { next ->
+            val key=viewKey(next)
+            if(key==lastViewKey)return@subscribe
+            lastViewKey=key
+            // 助手从运行变为停止 = 一次听剧刚落盘，今日/近 7 天要重算
+            if(lastAssistant==AssistantPhase.RUNNING && next.assistant!=AssistantPhase.RUNNING)statsPending=true
+            lastAssistant=next.assistant
+            if(renderPosted)return@subscribe
+            renderPosted=true
+            window.decorView.post {
+                renderPosted=false
+                if(isDestroyed)return@post
+                renderSessionViews()
+                if(statsPending) { statsPending=false;refreshHomeStats() }
+            }
+        }
+    }
+
+    /** 首页会显示的快照字段：运行状态、定时（分钟精度）、暂停结果、场景。 */
+    private fun viewKey(s:SessionSnapshot)=
+        listOf(s.assistant,s.timer,s.displayMinute,s.pauseKeepBlack,s.pause,s.scene).joinToString("\u0001")
 
     private fun refreshStates() {
         pageHome.findViewById<View>(R.id.btn_first_use).visibility=
             if(prefs().getBoolean(FirstSuccessFlow.COMPLETE,false))View.GONE else View.VISIBLE
         WidgetData.refreshAll(this) // 小部件状态同步
-        val running = OverlayService.isRunning
-        if (running) {
-            pillStatus.setBackgroundResource(R.drawable.bg_pill_on)
-            pillStatus.setTextColor(getColor(R.color.brand_dark))
-            pillStatus.text = getString(R.string.status_running)
-        } else {
-            pillStatus.setBackgroundResource(R.drawable.bg_pill_off)
-            pillStatus.setTextColor(getColor(R.color.text_secondary))
-            pillStatus.text = getString(R.string.status_idle)
-        }
-        // 主按钮=助手控制：文案随运行状态变化
-        heroTitle.text = if (running) getString(R.string.hero_title_stop) else getString(R.string.hero_title_start)
-        pageHome.findViewById<TextView>(R.id.hero_sub).text =
-            if (running) getString(R.string.hero_sub_stop)
-            else getString(R.string.hero_sub_start)
+        renderSessionViews()
 
         // 自愈：服务在跑、悬浮球未隐藏但球丢失（ColorOS 偶发吞掉纯浮窗）→ 自动重建
         // ⚠️ 这里曾经换成过 OverlayService.syncBubbleAppearance()（会对账形态/皮肤）。
@@ -453,13 +483,37 @@ private fun checkRestore() {
         setPill(pageHome.findViewById(R.id.pill_notify), notifyOk, getString(R.string.pill_on), getString(R.string.pill_off))
         setPill(pageHome.findViewById(R.id.pill_media), hasMediaAccess(), getString(R.string.pill_on), getString(R.string.pill_off))
 
+        refreshUpgradeUi()
+    }
+
+    /**
+     * 只画由「服务此刻的状态」决定的三个控件：运行状态胶囊、主按钮文案、定时状态。
+     * 权限、备份时间那些不随会话状态变，不在这里碰——这个方法会在定时 tick 期间被反复调用，
+     * 必须便宜（不查权限、不读文件、不新建本地化上下文）。
+     */
+    private fun renderSessionViews() {
+        val running = OverlayService.isRunning
+        if (running) {
+            pillStatus.setBackgroundResource(R.drawable.bg_pill_on)
+            pillStatus.setTextColor(getColor(R.color.brand_dark))
+            pillStatus.text = getString(R.string.status_running)
+        } else {
+            pillStatus.setBackgroundResource(R.drawable.bg_pill_off)
+            pillStatus.setTextColor(getColor(R.color.text_secondary))
+            pillStatus.text = getString(R.string.status_idle)
+        }
+        // 主按钮=助手控制：文案随运行状态变化
+        heroTitle.text = if (running) getString(R.string.hero_title_stop) else getString(R.string.hero_title_start)
+        pageHome.findViewById<TextView>(R.id.hero_sub).text =
+            if (running) getString(R.string.hero_sub_stop)
+            else getString(R.string.hero_sub_start)
+
         val remain = OverlayService.instance?.timerRemainingMs() ?: 0
         pageHome.findViewById<TextView>(R.id.timer_state).text =
             if(OverlayService.instance?.timerWaitsForPlayback()==true) getString(R.string.timer_episode_waiting)
             else if (remain > 0) getString(R.string.timer_mode_status_fmt,remain / 60000 + 1,
                 getString(if(OverlayService.instance?.timerKeepsBlack()==true) R.string.timer_pause_keep_black else R.string.timer_return_video))
             else getString(R.string.timer_none)
-        refreshUpgradeUi()
     }
 
     /** 防杀保活指南：ColorOS后台限制的分步设置引导 */
